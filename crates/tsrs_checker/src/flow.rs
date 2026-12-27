@@ -4771,7 +4771,7 @@ impl Checker {
 
     // Check if a parameter, catch variable, or mutable local variable is assigned anywhere
     // flow.go:2661
-    pub(crate) fn is_symbol_assigned(&mut self, symbol: P<Symbol>) -> bool {
+    pub fn is_symbol_assigned(&mut self, symbol: P<Symbol>) -> bool {
         self.ensure_assignments_marked(symbol);
         self.marked_assignment_symbol_links
             .try_get(symbol)

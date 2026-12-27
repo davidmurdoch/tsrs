@@ -12,6 +12,7 @@ pub mod rule;
 
 pub mod utils;
 
+mod svelte;
 mod type_matches_specifier;
 
 mod rules {

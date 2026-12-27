@@ -331,7 +331,8 @@ fn string_index_type(context: &mut RuleContext<'_>, t: P<Type>) -> Option<P<Type
 }
 
 fn get_resolved_type(context: &mut RuleContext<'_>, node: P<Node>) -> Option<P<Type>> {
-    let t = context.checker.get_type_at_location(node);
+    let t = crate::svelte::reactive_type(context, node)
+        .unwrap_or_else(|| context.checker.get_type_at_location(node));
     let constraint = context.checker.get_base_constraint_of_type(t);
     if constraint.is_none() && t.flags().intersects(TypeFlags::TypeParameter) {
         return None;

@@ -489,3 +489,48 @@ fn an_incomplete_element_access_does_not_panic() {
         ]
     );
 }
+
+#[test]
+fn svelte_runes_preserve_real_unsafe_assignments_and_nonreactive_checks() {
+    if !has_node() {
+        return;
+    }
+    let base = project_with_files(
+        "svelte-runes",
+        &WITH_MAPPER.replace(".cmp", ".svelte"),
+        &[
+            (
+                "src/svelte/types/index.d.ts",
+                "declare function $props(): any; declare function $state<T>(initial: T): T; declare function $derived<T>(expression: T): T;",
+            ),
+            (
+                "src/A.svelte",
+                "let { id = JSON.parse('') }: { id?: string } = $props(); /* 🐢 */ const unsafe: string = JSON.parse(id); function f($props: () => any) { const { name }: { name: string } = $props(); }",
+            ),
+            (
+                "src/state.svelte.ts",
+                "let open = $state(false); export const label = $derived(open ? 1 : 0); export const once = open ? 1 : 0; export function toggle() { open = !open; } const locked = false; export const fixed = $derived(locked ? 1 : 0);",
+            ),
+        ],
+    );
+    let payload = payload_for_rules(
+        &base,
+        &["src/A.svelte", "src/state.svelte.ts"],
+        &["no-unsafe-assignment", "no-unnecessary-condition"],
+        false,
+    );
+    let (status, frames) = run(&payload, &["--runExternalCode"]);
+    assert_eq!(status, 0, "{frames:?}");
+    let mut reports = describe(&base, &frames);
+    reports.sort();
+    assert_eq!(reports.len(), 5, "{reports:?}");
+    for text in [
+        "id = JSON.parse",
+        "unsafe: string",
+        "{ name }",
+        "condition \"open\"",
+        "condition \"locked\"",
+    ] {
+        assert!(reports.iter().any(|line| line.contains(text)), "{text}: {reports:?}");
+    }
+}

@@ -518,6 +518,9 @@ impl Rule for NoUnsafeAssignment {
                 Comparison::Basic,
             ),
             Listener::Enter(Kind::VariableDeclaration) => {
+                if crate::svelte::typed_props(context, node) {
+                    return;
+                }
                 let comparison =
                     if node.type_node().is_some() { Comparison::Basic } else { Comparison::None };
                 check_full_assignment(context, node.name(), node.initializer(), node, comparison);
