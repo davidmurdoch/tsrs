@@ -35,7 +35,9 @@ fn is_rune(context: &mut RuleContext<'_>, call: P<Node>, name: &str) -> bool {
 /// visiting the binding elements so an unsafe default is still diagnosed.
 pub fn typed_props(context: &mut RuleContext<'_>, declaration: P<Node>) -> bool {
     declaration.type_node().is_some()
-        && declaration.name().is_some_and(|name| name.kind() == Kind::ObjectBindingPattern)
+        && declaration.name().is_some_and(|name| {
+            matches!(name.kind(), Kind::ObjectBindingPattern | Kind::Identifier)
+        })
         && context.source_file.original_file_name().ends_with(".svelte")
         && declaration.initializer().is_some_and(|init| {
             init.kind() == Kind::CallExpression
@@ -78,4 +80,50 @@ pub fn reactive_type(context: &mut RuleContext<'_>, node: P<Node>) -> Option<P<T
         return None;
     }
     Some(context.checker.get_type_of_symbol_exported(symbol))
+}
+
+/// A Svelte key consumes its value as an identity. The mapper emits the
+/// operand as a standalone statement. Only the statement beginning at
+/// the key operand is consumed, never a nested handler or function body.
+pub fn is_key_operand(context: &RuleContext<'_>, statement: P<Node>) -> bool {
+    let file = context.source_file;
+    if !file.original_file_name().ends_with(".svelte") {
+        return false;
+    }
+    let Some(map) = file.span_map() else {
+        return false;
+    };
+    let start = crate::rule::trim_node_range(file, statement).pos;
+    let (pos, fidelity) = map.virtual_to_original_position(start);
+    fidelity.is_exact()
+        && file
+            .original_text()
+            .get(..pos as usize)
+            .is_some_and(|prefix| prefix.trim_end().ends_with("{#key"))
+}
+
+/// A template attribute becomes a quoted object property. When the
+/// opening quote was generated, the whole property range would include
+/// the opening template brace but miss its closing brace. Highlight the
+/// authored value instead. Keep the usual range for authored properties.
+pub fn assignment_target(context: &RuleContext<'_>, node: P<Node>) -> P<Node> {
+    let file = context.source_file;
+    if node.kind() == Kind::PropertyAssignment
+        && file.original_file_name().ends_with(".svelte")
+        && let Some(map) = file.span_map()
+        && let Some(value) = node.initializer()
+        && let Some(name) = node.name()
+        && name.kind() == Kind::StringLiteral
+        && !map
+            .virtual_to_original_position(crate::rule::trim_node_range(file, name).pos)
+            .1
+            .is_exact()
+        && map
+            .virtual_to_original_position(crate::rule::trim_node_range(file, value).pos)
+            .1
+            .is_exact()
+    {
+        return value;
+    }
+    node
 }

@@ -321,6 +321,7 @@ fn receiver_type(
 /// Default values of binding elements and parameter properties are reported from the binding name,
 /// where the `ESTree` `AssignmentPattern` starts.
 fn report_assignment(context: &mut RuleContext<'_>, node: P<Node>, message: RuleMessage) {
+    let node = crate::svelte::assignment_target(context, node);
     let mut range = trim_node_range(context.source_file, node);
     if node.kind() == Kind::BindingElement
         || node.kind() == Kind::Parameter

@@ -437,6 +437,9 @@ impl Rule for NoFloatingPromises {
             }
             return;
         }
+        if crate::svelte::is_key_operand(context, node) {
+            return;
+        }
         if self.ignore_iife && is_async_iife(node) {
             return;
         }
