@@ -9,6 +9,28 @@ use tsrs_core::{P, jsnum};
 use crate::protocol::Range;
 use crate::rule::trim_node_range;
 
+/// A later optional spread still leaves a path where this member wins.
+pub fn property_overwritten(checker: &mut Checker, member: P<Node>, name: &str) -> bool {
+    let properties = member.parent().unwrap().properties();
+    let index = properties.iter().position(|&p| p == member).unwrap();
+    properties[index + 1..].iter().any(|&prop| {
+        if prop.kind() != Kind::SpreadAssignment {
+            return prop
+                .name()
+                .and_then(ast::try_get_text_of_property_name)
+                .is_some_and(|key| key == name);
+        }
+        let spread = checker.get_type_at_location(prop.expression().unwrap());
+        checker.get_property_of_type(spread, name).is_some_and(|symbol| {
+            !symbol.flags().intersects(SymbolFlags::Optional)
+                && !symbol.check_flags().intersects(ast::CheckFlags::Partial)
+                && !tsrs_checker::get_declaration_modifier_flags_from_symbol_exported(symbol)
+                    .intersects(ast::ModifierFlags::Private | ast::ModifierFlags::Protected)
+                && Checker::is_spreadable_property(symbol)
+        })
+    })
+}
+
 pub fn get_await_token_removal_range(source_file: P<SourceFile>, pos: u32) -> Range {
     let range = tsrs_scanner::get_range_of_token_at_position(source_file, pos);
     Range {

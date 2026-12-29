@@ -15,6 +15,7 @@ pub struct NoFloatingPromises {
     allow_for_known_safe_calls: Vec<TypeOrValueSpecifier>,
     allow_for_known_safe_promises: Vec<TypeOrValueSpecifier>,
     check_thenables: bool,
+    check_nested: bool,
     ignore_iife: bool,
     ignore_void: bool,
 }
@@ -104,10 +105,11 @@ fn add_await(
     node: P<Node>,
     raw_expression: P<Node>,
 ) -> Vec<Fix> {
-    if expression.kind() == Kind::VoidExpression {
+    let keyword = if node.kind() == Kind::VoidExpression { node } else { expression };
+    if keyword.kind() == Kind::VoidExpression {
         let range = tsrs_scanner::get_range_of_token_at_position(
             context.source_file,
-            expression.pos().expect_source("parsed lint node"),
+            keyword.pos().expect_source("parsed lint node"),
         );
         return vec![Fix {
             range: Range { pos: range.source_pos().unwrap(), end: range.source_end().unwrap() },
@@ -173,6 +175,7 @@ impl NoFloatingPromises {
             allow_for_known_safe_calls: specifiers("allowForKnownSafeCalls")?,
             allow_for_known_safe_promises: specifiers("allowForKnownSafePromises")?,
             check_thenables: boolean("checkThenables", false)?,
+            check_nested: boolean("checkNested", false)?,
             ignore_iife: boolean("ignoreIIFE", false)?,
             ignore_void: boolean("ignoreVoid", true)?,
         })
@@ -266,7 +269,7 @@ impl NoFloatingPromises {
                 .is_unhandled_promise(context, expression.left, false)
                 .or_else(|| self.is_unhandled_promise(context, expression.right(), false));
         }
-        if !self.ignore_void && node.kind() == Kind::VoidExpression {
+        if !self.check_nested && !self.ignore_void && node.kind() == Kind::VoidExpression {
             return self.is_unhandled_promise(context, node.expression().unwrap(), false);
         }
         let ty = context.checker.get_type_at_location(node);
@@ -282,7 +285,11 @@ impl NoFloatingPromises {
         if node.kind() == Kind::CallExpression {
             // Upstream wraps a nested optional chain in a ChainExpression, which it never treats as
             // a handled call.
-            if !is_root && ast::is_optional_chain(node) && ast::is_outermost_optional_chain(node) {
+            if !self.check_nested
+                && !is_root
+                && ast::is_optional_chain(node)
+                && ast::is_outermost_optional_chain(node)
+            {
                 return Some(result);
             }
             let call = node.as_call_expression();
@@ -395,6 +402,12 @@ impl NoFloatingPromises {
             (false, true) => MessageId::FloatingUselessRejectionHandler,
             (false, false) => MessageId::Floating,
         };
+        // Replacing a nested void with await can change a return value or
+        // argument, even when the containing function is async.
+        let can_await = !self.check_nested
+            || (node.flags().intersects(ast::NodeFlags::AwaitContext)
+                && (node.kind() != Kind::VoidExpression
+                    || node.parent().is_some_and(|p| p.kind() == Kind::ExpressionStatement)));
         let suggestions = if context.options.fix_suggestions {
             let mut suggestions = Vec::new();
             if self.ignore_void {
@@ -406,10 +419,12 @@ impl NoFloatingPromises {
                 suggestions
                     .push(Suggestion { message: MessageId::FloatingFixVoid.message(), fixes });
             }
-            suggestions.push(Suggestion {
-                message: MessageId::FloatingFixAwait.message(),
-                fixes: add_await(context, expression, node, raw_expression),
-            });
+            if can_await {
+                suggestions.push(Suggestion {
+                    message: MessageId::FloatingFixAwait.message(),
+                    fixes: add_await(context, expression, node, raw_expression),
+                });
+            }
             suggestions
         } else {
             Vec::new()
@@ -426,10 +441,20 @@ impl NoFloatingPromises {
 
 impl Rule for NoFloatingPromises {
     fn listens_to(&self, listener: Listener) -> bool {
-        matches!(listener, Listener::Enter(Kind::ExpressionStatement | Kind::ArrowFunction))
+        matches!(listener, Listener::Enter(Kind::ExpressionStatement))
+            || (!self.check_nested && matches!(listener, Listener::Enter(Kind::ArrowFunction)))
+            || (self.check_nested
+                && !self.ignore_void
+                && matches!(listener, Listener::Enter(Kind::VoidExpression)))
     }
 
     fn visit(&mut self, _: Listener, node: P<Node>, context: &mut RuleContext<'_>) {
+        // Visit the operand just once wherever void discards a value, including
+        // return statements, argument lists and conditional callback bodies.
+        if node.kind() == Kind::VoidExpression {
+            self.check_node(context, node, node.expression().unwrap(), false);
+            return;
+        }
         if node.kind() == Kind::ArrowFunction {
             let body = node.body().unwrap();
             if ast::skip_parentheses(body).kind() == Kind::VoidExpression {

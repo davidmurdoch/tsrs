@@ -1,7 +1,7 @@
 //! Port of tsgolint's `internal/rules/no_unnecessary_type_assertion/no_unnecessary_type_assertion.go`.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use tsrs_ast::{self as ast, CheckFlags, Kind, ModifierFlags, Node, NodeFlags, SymbolFlags};
+use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, NodeFlags};
 use tsrs_checker::{
     self as checker, AliasArg, CheckMode, ContextFlags, ObjectFlags, Signature, SignatureKind,
     Type, TypeFacts, TypeFlags, UnionReduction,
@@ -549,34 +549,8 @@ fn in_narrowing_assignment(
                     path.push(index.map_or_else(|| "-1".into(), |index| index.to_string()));
                 }
                 Kind::ObjectLiteralExpression if path_known && !path.is_empty() => {
-                    let properties = parent.properties();
-                    let index = properties.iter().position(|&node| node == current).unwrap();
-                    for &property in &properties[index + 1..] {
-                        if property.kind() == Kind::SpreadAssignment {
-                            let spread = context
-                                .checker
-                                .get_type_at_location(property.expression().unwrap());
-                            if let Some(overwriting) =
-                                context.checker.get_property_of_type(spread, path.last().unwrap())
-                                && !overwriting.flags().intersects(SymbolFlags::Optional)
-                                && !overwriting.check_flags().intersects(CheckFlags::Partial)
-                                && !checker::get_declaration_modifier_flags_from_symbol_exported(
-                                    overwriting,
-                                )
-                                .intersects(ModifierFlags::Private | ModifierFlags::Protected)
-                                && checker::Checker::is_spreadable_property(overwriting)
-                            {
-                                return false;
-                            }
-                            continue;
-                        }
-                        if property
-                            .name()
-                            .and_then(ast::try_get_text_of_property_name)
-                            .is_some_and(|name| name == *path.last().unwrap())
-                        {
-                            return false;
-                        }
+                    if utils::property_overwritten(context.checker, current, path.last().unwrap()) {
+                        return false;
                     }
                 }
                 _ => {}

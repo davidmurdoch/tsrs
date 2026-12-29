@@ -2315,40 +2315,98 @@ fn no_duplicate_type_constituents_uses_go_token_ranges_inside_jsdoc() {
     assert_eq!(fix["range"], range);
 }
 
-#[test]
-fn no_floating_promises_gates_suggestions_and_preserves_unicode_insertion_ranges() {
+fn floating_payload(source: &str, ignore_void: bool, check_nested: bool) -> Value {
     let file = std::env::current_dir()
         .unwrap()
         .join("target/lint-floating/virtual.ts")
         .to_string_lossy()
         .into_owned();
+    protocol::object([
+        ("version", Value::Integer(2)),
+        (
+            "configs",
+            Value::Array(vec![protocol::object([
+                ("file_paths", Value::Array(vec![Value::String(file.clone())])),
+                (
+                    "rules",
+                    Value::Array(vec![protocol::object([
+                        ("name", Value::String("no-floating-promises".into())),
+                        (
+                            "options",
+                            protocol::object([
+                                ("ignoreVoid", Value::Bool(ignore_void)),
+                                ("checkNested", Value::Bool(check_nested)),
+                            ]),
+                        ),
+                    ])]),
+                ),
+            ])]),
+        ),
+        (
+            "source_overrides",
+            Value::Object(std::iter::once((file, Value::String(source.into()))).collect()),
+        ),
+    ])
+}
+
+#[test]
+fn no_floating_promises_checks_nested_void_once_without_changing_values() {
+    let source = r"
+        declare function save(id: number): Promise<string>;
+        declare const ok: boolean;
+        async function ready() { void save(1); }
+        const click = () => void save(2);
+        function close() { return void save(3); }
+        const submit = () => ok ? void save(4) : undefined;
+        [1, void save(5), 2];
+        function press() { void save(6); }
+        void save(7).catch(() => {});
+        void 0;
+    ";
+    for ignore_void in [false, true] {
+        let (status, frames) =
+            run(&floating_payload(source, ignore_void, true), &["-fix-suggestions"]);
+        assert_eq!(status, 0);
+        assert_eq!(frames.len(), if ignore_void { 0 } else { 6 }, "{frames:?}");
+        for (index, (_, frame)) in frames.iter().enumerate() {
+            let Value::Object(diagnostic) = frame else { panic!() };
+            let call = format!("save({})", index + 1);
+            let start = source.find(&call).unwrap();
+            assert_eq!(
+                diagnostic["range"],
+                protocol::object([
+                    ("pos", Value::Number(start as f64)),
+                    ("end", Value::Number((start + call.len()) as f64)),
+                ])
+            );
+            assert_eq!(diagnostic.contains_key("suggestions"), index == 0);
+        }
+    }
+}
+
+#[test]
+fn no_floating_promises_checks_handlers_in_nested_optional_chains() {
+    let source = r"
+        declare const api: {save(): Promise<void>} | undefined;
+        declare const ready: boolean;
+        ready && api?.save().catch(() => {});
+        ready && api?.save().then(undefined, () => {});
+        ready && api?.save().catch();
+    ";
+    let (status, frames) = run(&floating_payload(source, false, true), &[]);
+    assert_eq!(status, 0);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    let Value::Object(diagnostic) = &frames[0].1 else { panic!() };
+    let start = source.find("api?.save().catch()").unwrap();
+    let Value::Object(range) = &diagnostic["range"] else { panic!() };
+    assert_eq!(range["pos"], Value::Number(start as f64));
+}
+
+#[test]
+fn no_floating_promises_gates_suggestions_and_preserves_unicode_insertion_ranges() {
     let source = "declare const 等待: Promise<void>; 等待;";
     for ignore_void in [false, true] {
-        let payload = protocol::object([
-            ("version", Value::Integer(2)),
-            (
-                "configs",
-                Value::Array(vec![protocol::object([
-                    ("file_paths", Value::Array(vec![Value::String(file.clone())])),
-                    (
-                        "rules",
-                        Value::Array(vec![protocol::object([
-                            ("name", Value::String("no-floating-promises".into())),
-                            (
-                                "options",
-                                protocol::object([("ignoreVoid", Value::Bool(ignore_void))]),
-                            ),
-                        ])]),
-                    ),
-                ])]),
-            ),
-            (
-                "source_overrides",
-                Value::Object(
-                    std::iter::once((file.clone(), Value::String(source.into()))).collect(),
-                ),
-            ),
-        ]);
+        let payload = floating_payload(source, ignore_void, false);
         for flags in [vec![], vec!["-fix"], vec!["-fix-suggestions"]] {
             let (status, frames) = run(&payload, &flags);
             assert_eq!(status, 0);

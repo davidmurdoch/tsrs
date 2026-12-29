@@ -1,9 +1,124 @@
-//! Svelte runes have a compiler contract that differs from the ambient
-//! function signatures. Keep that contract out of the TypeScript checker.
+//! Svelte runes and template events have compiler contracts that differ from
+//! the ambient function signatures. Keep those out of the TypeScript checker.
 use crate::rule::RuleContext;
 use tsrs_ast::{self as ast, Kind, Node, NodeFlags};
 use tsrs_checker::Type;
 use tsrs_core::P;
+
+#[derive(PartialEq, Eq)]
+pub enum Attributes {
+    Element,
+    Component,
+}
+
+/// Svelte's mapper lowers DOM listeners to svelteHTML.createElement and
+/// component attributes to new Component({ props: ... }). Never reinterpret
+/// authored calls, even when they have the same name as a generated helper.
+pub fn attributes(context: &RuleContext<'_>, property: P<Node>) -> Option<(Attributes, P<Node>)> {
+    let file = context.source_file;
+    if !file.original_file_name().ends_with(".svelte") {
+        return None;
+    }
+    let map = file.span_map()?;
+    let mut object = property.parent().filter(|p| p.kind() == Kind::ObjectLiteralExpression)?;
+    // An inline spread can contain a handler or another named spread.
+    while let Some(spread) = containing_spread(object) {
+        object = spread.parent().filter(|p| p.kind() == Kind::ObjectLiteralExpression)?;
+    }
+    let parent = object.parent()?;
+    let generated = |n| {
+        !map.virtual_to_original_position(crate::rule::trim_node_range(file, n).pos).1.is_exact()
+    };
+    if parent.kind() == Kind::CallExpression {
+        let callee = parent.as_call_expression().expression;
+        if callee.kind() == Kind::PropertyAccessExpression
+            && callee.name()?.text() == "createElement"
+            && callee.expression()?.kind() == Kind::Identifier
+            && callee.expression()?.text() == "svelteHTML"
+            && generated(callee)
+        {
+            return Some((Attributes::Element, object));
+        }
+    } else if parent.kind() == Kind::PropertyAssignment
+        && parent.name()?.kind() == Kind::Identifier
+        && parent.name()?.text() == "props"
+        && parent.parent()?.parent()?.kind() == Kind::NewExpression
+        && generated(parent)
+    {
+        return Some((Attributes::Component, object));
+    }
+    None
+}
+
+// In a conditional, TypeScript can reduce () => Promise<void> | () => void
+// to a single void-returning callback. Visit each value the receiver can see.
+fn branches(node: P<Node>) -> Option<(P<Node>, Option<P<Node>>)> {
+    match node.kind() {
+        Kind::ParenthesizedExpression | Kind::SatisfiesExpression => {
+            Some((node.expression()?, None))
+        }
+        Kind::ConditionalExpression => {
+            let test = node.as_conditional_expression();
+            Some((test.when_true, Some(test.when_false)))
+        }
+        _ if ast::is_logical_or_coalescing_binary_expression(node) => {
+            let binary = node.as_binary_expression();
+            if binary.operator_token.kind() == Kind::AmpersandAmpersandToken {
+                Some((binary.right(), None))
+            } else {
+                Some((binary.left(), Some(binary.right())))
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn attribute_values(root: P<Node>) -> impl Iterator<Item = P<Node>> {
+    let mut next = Some(root);
+    let mut pending = Vec::new();
+    std::iter::from_fn(move || {
+        let mut node = next.take().or_else(|| pending.pop())?;
+        while let Some((first, second)) = branches(node) {
+            if let Some(other) = second {
+                pending.push(other);
+            }
+            node = first;
+        }
+        Some(node)
+    })
+}
+
+fn containing_spread(mut object: P<Node>) -> Option<P<Node>> {
+    loop {
+        let parent = object.parent()?;
+        if parent.kind() == Kind::SpreadAssignment {
+            return Some(parent);
+        }
+        let (first, second) = branches(parent)?;
+        if first != object && second != Some(object) {
+            return None;
+        }
+        object = parent;
+    }
+}
+
+pub fn overridden(
+    context: &mut RuleContext<'_>,
+    mut member: P<Node>,
+    object: P<Node>,
+    name: &str,
+) -> bool {
+    loop {
+        if crate::utils::property_overwritten(context.checker, member, name) {
+            return true;
+        }
+        let literal = member.parent().unwrap();
+        if literal == object {
+            return false;
+        }
+        member = containing_spread(literal).expect("inline attribute spread");
+    }
+}
 
 fn is_rune(context: &mut RuleContext<'_>, call: P<Node>, name: &str) -> bool {
     if call.kind() != Kind::CallExpression {

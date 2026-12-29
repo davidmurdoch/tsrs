@@ -491,6 +491,75 @@ fn an_incomplete_element_access_does_not_panic() {
 }
 
 #[test]
+fn svelte_events_and_spreads_respect_the_final_receiver_and_original_spans() {
+    if !has_node() {
+        return;
+    }
+    let base = project_with_files(
+        "svelte-events",
+        &WITH_MAPPER.replace(".cmp", ".svelte"),
+        &[(
+            "src/UI.svelte",
+            r#"// 🐢 Non-BMP prefix
+declare const svelteHTML: {createElement(tag: string, attrs: {onclick: () => any}): void};
+declare class Child {constructor(options: {props?: {onClick: () => void}})}
+declare function save(): Promise<void>;
+declare const enabled: boolean;
+const props = {onClick: save};
+const listeners = {onclick: save};
+const safe = {onClick: () => {}};
+const optional: {onClick?: () => void} = enabled ? safe : {};
+svelteHTML.createElement("button", {onclick: save});
+//!element onclick: save
+//!element ...listeners
+//!element ...listeners, onclick: () => {}
+//!element ...{onclick: save}
+//!element ...{async onclick() { await save(); }}
+//!element onclick: save, ...{onclick: () => {}}
+//!element ...(enabled && listeners)
+//!element onclick: enabled ? save : safe.onClick
+//!component onClick: enabled ? save : safe.onClick
+//!element ...(enabled ? listeners : {}), onclick: () => {}
+//!component ...props
+//!component ...(enabled ? props : safe)
+//!component ...props, ...optional
+//!component ...props, ...props
+//!component ...props, ...safe
+//!component ...{...props}, ...safe
+//!component ...props, onClick: () => {}
+//!component onClick: save, ...{onClick: () => {}}
+//!component ...{onClick: save}, onClick: () => {}
+//!component onClick: () => { save().catch(() => {}); }
+"#,
+        )],
+    );
+    let payload = payload_for_rules(&base, &["src/UI.svelte"], &["no-misused-promises"], false);
+    let (status, frames) = run(&payload, &["--runExternalCode"]);
+    assert_eq!(status, 0, "{frames:?}");
+    let mut reports = describe(&base, &frames);
+    reports.sort();
+    assert_eq!(
+        reports,
+        [
+            "async onclick",
+            "listeners",
+            "listeners",
+            "props",
+            "props",
+            "props",
+            "props",
+            "save",
+            "save",
+            "save",
+            "save"
+        ]
+        .map(|source| format!(
+            "/src/UI.svelte no-misused-promises {source:?} labels=1 fixes=0 suggestions=0"
+        ))
+    );
+}
+
+#[test]
 fn svelte_runes_preserve_real_unsafe_assignments_and_nonreactive_checks() {
     if !has_node() {
         return;

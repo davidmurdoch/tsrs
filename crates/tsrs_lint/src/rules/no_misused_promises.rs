@@ -7,6 +7,7 @@ use tsrs_core::{P, json::Value};
 
 use crate::protocol::{Diagnostic, LabeledRange, Range, RuleMessage};
 use crate::rule::{Listener, Rule, RuleContext, trim_node_range};
+use crate::svelte::{self, Attributes};
 use crate::utils::{
     get_constrained_type_at_location, get_function_head_loc, get_heritage_clauses,
     get_static_member_access_value, get_well_known_symbol_property_of_type,
@@ -787,34 +788,96 @@ impl NoMisusedPromises {
         }
     }
 
+    fn check_spread_callbacks(context: &mut RuleContext<'_>, node: P<Node>) {
+        let Some((kind, object)) = svelte::attributes(context, node) else {
+            return;
+        };
+        // Svelte component constructor options can declare props optional.
+        let target = context
+            .checker
+            .get_contextual_type(object, ContextFlags::None)
+            .map(|t| context.checker.get_non_nullable_type(t));
+        for expression in svelte::attribute_values(node.expression().unwrap()) {
+            // Inline members are visited individually, with their own spans.
+            if expression.kind() == Kind::ObjectLiteralExpression {
+                continue;
+            }
+            let spread = get_constrained_type_at_location(context.checker, expression);
+            let mut seen = FxHashSet::default();
+            for &part in union_type_parts(&spread) {
+                for &property in context.checker.get_properties_of_type(part) {
+                    let name = property.name();
+                    if (kind == Attributes::Element && !name.starts_with("on"))
+                        || !checker::Checker::is_spreadable_property(property)
+                    {
+                        continue;
+                    }
+                    let actual = context.checker.get_type_of_symbol_exported(property);
+                    if !is_thenable_returning_function_type(context, expression, actual)
+                        || !seen.insert(name)
+                        || svelte::overridden(context, node, object, name)
+                    {
+                        continue;
+                    }
+                    if kind == Attributes::Element
+                        || target
+                            .and_then(|t| context.checker.get_type_of_property_of_type(t, name))
+                            .is_some_and(|t| {
+                                is_void_returning_function_type(context, expression, t)
+                            })
+                    {
+                        let mut message = MessageId::VoidReturnProperty.message();
+                        message.description = format!(
+                            "Spread supplies a Promise-returning function for `{name}` where the return value is ignored."
+                        );
+                        report_node(context, expression, message, None);
+                    }
+                }
+            }
+        }
+    }
+
     fn check_property(context: &mut RuleContext<'_>, node: P<Node>) {
+        let initializer = match node.kind() {
+            Kind::PropertyAssignment => node.initializer().unwrap(),
+            Kind::ShorthandPropertyAssignment => node.name().unwrap(),
+            Kind::MethodDeclaration => node,
+            _ => unreachable!("no-misused-promises property"),
+        };
+        let callback = if let Some(name) =
+            node.name().filter(|name| ast::is_property_name_literal(*name))
+            && let Some((kind, object)) = svelte::attributes(context, node)
+            && (kind == Attributes::Component || name.text().starts_with("on"))
+        {
+            let Some(handler) = svelte::attribute_values(initializer)
+                .find(|&value| returns_thenable(context, value))
+            else {
+                return;
+            };
+            if svelte::overridden(context, node, object, name.text()) {
+                return;
+            }
+            // svelte/elements.d.ts permits any return value for DOM events.
+            // The browser does not consume the returned Promise.
+            if kind == Attributes::Element {
+                report_node(context, handler, MessageId::VoidReturnAttribute.message(), None);
+                return;
+            }
+            Some(handler)
+        } else {
+            None
+        };
         match node.kind() {
-            Kind::PropertyAssignment => {
-                let initializer = node.initializer().unwrap();
+            Kind::PropertyAssignment | Kind::ShorthandPropertyAssignment => {
                 if let Some(t) =
                     context.checker.get_contextual_type(initializer, ContextFlags::None)
                     && is_void_returning_function_type(context, initializer, t)
-                    && returns_thenable(context, initializer)
+                    && (callback.is_some() || returns_thenable(context, initializer))
                 {
                     let expectation = local_property_expectation(context, node, t);
                     report_node(
                         context,
-                        initializer,
-                        MessageId::VoidReturnProperty.message(),
-                        expectation,
-                    );
-                }
-            }
-            Kind::ShorthandPropertyAssignment => {
-                let name = node.name().unwrap();
-                if let Some(t) = context.checker.get_contextual_type(name, ContextFlags::None)
-                    && is_void_returning_function_type(context, name, t)
-                    && returns_thenable(context, name)
-                {
-                    let expectation = local_property_expectation(context, node, t);
-                    report_node(
-                        context,
-                        name,
+                        callback.unwrap_or(initializer),
                         MessageId::VoidReturnProperty.message(),
                         expectation,
                     );
@@ -1002,7 +1065,8 @@ impl Rule for NoMisusedPromises {
             Kind::ClassDeclaration | Kind::ClassExpression | Kind::InterfaceDeclaration => {
                 options.inherited_methods
             }
-            Kind::PropertyAssignment
+            Kind::SpreadAssignment
+            | Kind::PropertyAssignment
             | Kind::MethodDeclaration
             | Kind::ShorthandPropertyAssignment => options.properties,
             Kind::ReturnStatement => options.returns,
@@ -1057,7 +1121,12 @@ impl Rule for NoMisusedPromises {
             Kind::SpreadElement | Kind::SpreadAssignment => {
                 let expression = node.expression().unwrap();
                 let t = context.checker.get_type_at_location(expression);
-                if is_thenable_type(context.checker, expression, t) {
+                if node.kind() == Kind::SpreadAssignment
+                    && self.void_return.as_ref().is_some_and(|options| options.properties)
+                {
+                    Self::check_spread_callbacks(context, node);
+                }
+                if self.checks_spreads && is_thenable_type(context.checker, expression, t) {
                     let range = Range {
                         pos: trim_node_range(context.source_file, node).pos,
                         end: trim_node_range(context.source_file, expression).pos,

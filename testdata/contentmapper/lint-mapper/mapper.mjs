@@ -57,6 +57,16 @@ function transform(params) {
     mappings.push([bytes(text), bytes(statement), nameStart, bytes(name), 1])
     text += statement + '\n'
   }
+  // Emit the two Svelte template call shapes with just the authored
+  // attributes mapped. A lookalike in the original script stays verbatim.
+  for (const match of main.matchAll(/^\/\/!(element|component) (.+)$/gm)) {
+    const attributes = match[2]
+    const offset = bytes(main.slice(0, match.index + match[0].length - attributes.length))
+    const element = match[1] === 'element'
+    text += element ? 'svelteHTML.createElement("button", {' : 'new Child({props: {'
+    mappings.push([bytes(text), bytes(attributes), offset, bytes(attributes), 0])
+    text += attributes + (element ? '});\n' : '}});\n')
+  }
   // [originalStart, originalLength, virtualStart, virtualEnd, policy] with policy 0 = ignore
   const directives = []
   for (const match of main.matchAll(/^\/\/!(call|ignored-call) (\w+)$/gm)) {
